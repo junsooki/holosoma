@@ -214,7 +214,7 @@ class InteractionMeshRetargeter:
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
         self.converged_step = 1e-4  # SQP stop: the step norm (rad / m) under which the linearized rows hold to ~1e-8
-        self._restored, self.restoration_steps = False, []  # SQP feasibility-restoration steps (frame per step)
+        self._restored, self.restoration_steps, self.extended_frames = False, [], []  # SQP feasibility-restoration steps (frame per step)
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
@@ -724,9 +724,11 @@ class InteractionMeshRetargeter:
         # Save results
         if self.restoration_steps:
             print(f"[restoration] {len(self.restoration_steps)} feasibility-restoration SQP steps on frames {sorted(set(self.restoration_steps))}")
+        print(f"[converge] {len(set(self.extended_frames))} frames iterated past n_iter: {sorted(set(self.extended_frames))}")
         np.savez(
             dest_res_path,
             restoration_frames=np.array(sorted(set(self.restoration_steps)), dtype=int),
+            extended_frames=np.array(sorted(set(self.extended_frames)), dtype=int),
             qpos=np.array(retargeted_motions)[1:],
             human_joints=human_joint_motions,
             fps=30,
@@ -1969,7 +1971,11 @@ class InteractionMeshRetargeter:
     ):
         """Iterate the solver for multiple iterations."""
         last_cost = np.inf
-        for _ in range(n_iter):
+        # an unconverged frame keeps iterating up to the first frame's budget (50): stopping at n_iter left the last step's
+        # linearization error (10 um) past the seat xy box (D7-vm15)
+        for it in range(max(n_iter, 50)):
+            if it == n_iter:
+                self.extended_frames.append(frame_idx)
             self._restored = False
             q_a_n_last = q_n[self.q_a_indices]
             q_n, cost = self.solve_single_iteration(
