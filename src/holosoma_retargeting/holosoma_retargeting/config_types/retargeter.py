@@ -157,7 +157,10 @@ class RetargeterConfig:
     """Opt-in seated contact, a JSON path; empty = off. Keys: `windows` [[start, end], ...] inclusive frames, `body` the
     robot body, `body_point` [x, y, z] the point in that body's frame that is placed (e.g. the bottom of the pelvis), `contact_bodies` the robot bodies whose collision geoms touch the seat,
     `target_local` [x, y, z] the contact location in the task object's frame (only x, y are used), `xy_tolerance` (m),
-    `gap_tolerance` (m). On window frames, hard: the body point's xy at the object pose applied to target_local within
+    `gap_tolerance` (m); optional `clearance` (T,) the person's contact point to the object (m, solve scale), `approach`
+    and `release` [[a, b], ...]: on the frames strictly between a and b, hard: the contact bodies' distance to the object
+    at most rho * clearance + gap_tolerance, rho = the robot's distance / the person's clearance at the segment's free end
+    (a for an approach, b for a release) in a first pass without these rows. On window frames, hard: the body point's xy at the object pose applied to target_local within
     xy_tolerance, and the smallest distance between the contact bodies' collision geoms and the task object's at most
     gap_tolerance (the non-penetration rows keep it at least -penetration_tolerance)."""
     held_object: str = ""

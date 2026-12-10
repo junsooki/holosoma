@@ -213,6 +213,7 @@ class InteractionMeshRetargeter:
         self.rotation_increments = dict(np.load(rotation_increments, allow_pickle=True)) if rotation_increments else None
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
+        self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
         if (self.prior is None) != (self.hc is None):
@@ -550,6 +551,24 @@ class InteractionMeshRetargeter:
             tuple: (retargeted_motions, obj_pts_demo_list, obj_pts_list, tetrahedra)
         """
         num_frames = human_joint_motions.shape[0]
+        if self.seat is not None and (self.seat.get("approach") or self.seat.get("release")) and self._seat_rho is None:
+            # first pass without the approach / release rows: the robot's own clearance at each segment's free end
+            self._seat_rho = {}
+            first = str(dest_res_path).replace(".npz", "_pass1.npz")
+            Q1 = self.retarget_motion(human_joint_motions, object_poses, object_poses_augmented, object_points_local_demo,
+                                      object_points_local, foot_sticking_sequences, q_a_init, q_nominal_list, original, first)[0]
+            c = self.seat["clearance"]
+            rho = {}
+            for kind, segs in (("approach", self.seat.get("approach", [])), ("release", self.seat.get("release", []))):
+                for a, b in segs:
+                    k = a if kind == "approach" else b  # the free end: the person at rest, away from the seat
+                    if c[k] <= 0:
+                        raise RuntimeError(f"seat {kind} {a}-{b}: the person's clearance at frame {k} is {c[k]}")
+                    rho[(kind, a, b)] = self._seat_pair(Q1[k])[0] / c[k]
+            print(f"[seat] clearance ratios robot / person: { {f'{k[0]} {k[1]}-{k[2]}': round(v, 3) for k, v in rho.items()} }")
+            self._seat_rho = rho
+            self._foot_lock_xy = {}
+            self.collision_log = []
         if self.v2 is not None:
             return self._vicar_stage2(human_joint_motions, dest_res_path, object_poses, object_points_local_demo, object_points_local), [], [], []
         if isinstance(object_points_local_demo, list):
@@ -942,8 +961,8 @@ class InteractionMeshRetargeter:
                 col_names.append(self._pair_name(key[1], key[2]))
 
         # Seated contact (seat_contact): the body over its contact location on the object, the contact bodies on it
-        if self.seat is not None and any(s <= frame_idx <= e for s, e in self.seat["windows"]):
-            rows, names = self._seat_rows(q)
+        if self.seat is not None and (any(s <= frame_idx <= e for s, e in self.seat["windows"]) or self._seat_segment(frame_idx)):
+            rows, names = self._seat_rows(q, frame_idx)
             constraints += [J @ dqa >= lb for J, lb, _ in rows] + [J @ dqa <= ub for J, _, ub in rows]
             labels += [f"seat contact {n} lower" for n in names] + [f"seat contact {n} upper" for n in names]
 
@@ -1757,12 +1776,44 @@ class InteractionMeshRetargeter:
         for g in self._task_object_geoms:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if before else (0, 0)
 
-    def _seat_rows(self, q: np.ndarray):
+    def _seat_segment(self, frame_idx: int):
+        """(kind, a, b) of the approach / release segment strictly inside which frame_idx lies, once its ratio is known."""
+        for key in (self._seat_rho or {}):
+            if key[1] < frame_idx < key[2]:
+                return key
+        return None
+
+    def _seat_pair(self, q: np.ndarray):
+        """Smallest distance between the contact bodies' and the object's collision geoms at q: (dist, g1, g2, fromto)."""
+        S, m, d = self.seat, self.robot_model, self.robot_data
+        d.qpos[:] = q
+        mujoco.mj_forward(m, d)
+        bids = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) for b in S["contact_bodies"]}
+        robot_g = [g for g in range(m.ngeom) if int(m.geom_bodyid[g]) in bids and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        obj_g = [g for g in range(m.ngeom) if self.object_name in self._geom_names[g] and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        if not robot_g or not obj_g:
+            raise RuntimeError(f"seat_contact: {len(robot_g)} contact-body geoms, {len(obj_g)} object geoms")
+        fromto, best = np.zeros(6), None
+        for g1 in robot_g:
+            for g2 in obj_g:
+                dist = mujoco.mj_geomDistance(m, d, g1, g2, 10.0, fromto)
+                if best is None or dist < best[0]:
+                    best = (dist, g1, g2, fromto.copy())
+        return best
+
+    def _seat_rows(self, q: np.ndarray, frame_idx: int):
         """Linearized seated-contact rows (J, lower, upper) on dqa at q: the body point's xy on the object-frame target, and the
         smallest contact-body / object geom distance in [-penetration_tolerance, gap_tolerance]."""
         S = self.seat
         if not self.has_dynamic_object:
             raise RuntimeError("seat_contact needs the task object in q (object_interaction)")
+        seg = self._seat_segment(frame_idx)
+        if seg is not None:  # approach / release: no farther from the seat than the person, in the robot's proportion
+            dist, g1, g2, ft = self._seat_pair(q)
+            m = self.robot_model
+            J = self._compute_jacobian_for_contact_relative(m.geom(g1), m.geom(g2), self._geom_names[g1], self._geom_names[g2], ft, dist)
+            ub = self._seat_rho[seg] * float(S["clearance"][frame_idx]) + float(S["gap_tolerance"]) - dist
+            return [(J[self.q_a_indices], -dist - self.penetration_tolerance, ub)], [f"{seg[0]} clearance {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)"]
         body, point = S["body"], np.asarray(S["body_point"], dtype=float)
         J_B, _, _ = self._calc_manipulator_jacobians(q, links={body: body}, obj_frame=False, point_offsets=point)  # mj_forward at q
         bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, body)
