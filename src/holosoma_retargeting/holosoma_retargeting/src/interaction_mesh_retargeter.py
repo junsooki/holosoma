@@ -1836,7 +1836,7 @@ class InteractionMeshRetargeter:
             dist, g1, g2, ft = self._seat_pair(q)
             m = self.robot_model
             J = self._compute_jacobian_for_contact_relative(m.geom(g1), m.geom(g2), self._geom_names[g1], self._geom_names[g2], ft, dist)
-            ub = self._seat_rho[seg] * float(S["clearance"][frame_idx]) + float(S["gap_tolerance"]) - dist
+            ub = self._seat_rho[seg] * float(S["clearance"][frame_idx]) - dist
             return [(J[self.q_a_indices], -dist - self.penetration_tolerance, ub)], [f"{seg[0]} clearance {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)"]
         body, point = S["body"], np.asarray(S["body_point"], dtype=float)
         J_B, _, _ = self._calc_manipulator_jacobians(q, links={body: body}, obj_frame=False, point_offsets=point)  # mj_forward at q
@@ -1862,7 +1862,10 @@ class InteractionMeshRetargeter:
                     best = (dist, g1, g2, fromto.copy())
         dist, g1, g2, ft = best
         J = self._compute_jacobian_for_contact_relative(m.geom(g1), m.geom(g2), self._geom_names[g1], self._geom_names[g2], ft, dist)
-        rows.append((J[self.q_a_indices], -dist - self.penetration_tolerance, float(S["gap_tolerance"]) - dist))
+        # touching: no farther than the person's lift off their seated clearance (0 while they sit); without a person
+        # clearance, within gap_tolerance
+        top = max(float(S["clearance"][frame_idx]), 0.0) if "clearance" in S else float(S["gap_tolerance"])
+        rows.append((J[self.q_a_indices], -dist - self.penetration_tolerance, top - dist))
         names.append(f"gap {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)")
         return rows, names
 
