@@ -214,7 +214,8 @@ class InteractionMeshRetargeter:
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
         self.converged_step = 1e-4  # SQP stop: the step norm (rad / m) under which the linearized rows hold to ~1e-8
-        self._restored, self.restoration_steps, self.extended_frames = False, [], []  # SQP feasibility-restoration steps (frame per step)
+        self._restored, self.restoration_steps, self.extended_frames = False, [], []
+        self._pair_normal: dict[tuple[int, int], np.ndarray] = {}  # (geom1, geom2) -> last unit normal B->A  # SQP feasibility-restoration steps (frame per step)
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
@@ -2206,6 +2207,13 @@ class InteractionMeshRetargeter:
             nhat_BA_W = obstacle_normal
         elif norm_v > 1e-12:
             nhat_BA_W = np.sign(dist) * (v / norm_v)
+            if dist != 0.0:
+                self._pair_normal[(geom1.id, geom2.id)] = nhat_BA_W
+        # Touching meshes: MuJoCo's closest points coincide at zero distance and give no normal; the pair's normal from
+        # its last separated or penetrating query holds (a zero normal dropped the touching seat row: the pelvis jumped
+        # 37 mm off the seat on alternate frames, D7-vm17)
+        elif (geom1.id, geom2.id) in self._pair_normal:
+            nhat_BA_W = self._pair_normal[(geom1.id, geom2.id)]
         # Degenerate: points coincide. Heuristics fallback.
         # If one side is a plane/ground, use its known normal.
         elif "ground" in geom2_name.lower():
