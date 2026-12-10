@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import multiprocessing
 import sys
 import time
@@ -76,6 +77,7 @@ class InteractionMeshRetargeter:
         contact_anchors: str = "",
         rotation_increments: str = "",
         held_object: str = "",
+        seat_contact: str = "",
         prior: str = "",
         hand_contacts: str = "",
         collision_slack: float = 0.0,
@@ -210,6 +212,7 @@ class InteractionMeshRetargeter:
         self.contact_anchors = dict(np.load(contact_anchors, allow_pickle=True)) if contact_anchors else None
         self.rotation_increments = dict(np.load(rotation_increments, allow_pickle=True)) if rotation_increments else None
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
+        self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
         if (self.prior is None) != (self.hc is None):
@@ -238,9 +241,13 @@ class InteractionMeshRetargeter:
         self.foot_lock = foot_lock or FootLockConfig()
         self._foot_lock_windows: dict[str, tuple[tuple[int, int], ...]] = {"left": (), "right": ()}
         self._foot_lock_z_floors: dict[str, tuple[float, ...]] = {"left": (), "right": ()}
-        if self.foot_lock.windows is None:
+        self._foot_lock_xy: dict[tuple[str, int], np.ndarray] = {}  # (link, window start) -> held xy (hold_xy)
+        windows_all = self.foot_lock.windows
+        if windows_all is None and self.foot_lock.windows_file:
+            windows_all = json.loads(Path(self.foot_lock.windows_file).read_text())
+        if windows_all is None:
             return
-        for key, windows in self.foot_lock.windows.items():
+        for key, windows in windows_all.items():
             key_lower = key.lower()
             side = None
             if key_lower.startswith("l") or ("left" in key_lower):
@@ -843,6 +850,8 @@ class InteractionMeshRetargeter:
                 for key, J_WF in J_WF_dict.items():
                     apply_left = ("left" in key) and foot_sticking[left_key]
                     apply_right = ("right" in key) and foot_sticking[right_key]
+                    if apply_foot_lock and self.foot_lock.hold_xy and self._is_foot_locked_in_window(key, frame_idx) is not None:
+                        apply_left = apply_right = False  # a locked foot: its xy is held from the window start (hold_xy)
                     if apply_left or apply_right:
                         p_lb = p_WF_t_last_dict[key] - p_WF_dict[key] - self.foot_sticking_tolerance
                         p_ub = p_lb + 2 * self.foot_sticking_tolerance  # symmetric window
@@ -869,6 +878,18 @@ class InteractionMeshRetargeter:
                         Jz @ dqa >= z_delta - self.foot_lock.tolerance,
                         Jz @ dqa <= z_delta + self.foot_lock.tolerance,
                     ]
+                    start = self._foot_lock_start(key, frame_idx)
+                    if self.foot_lock.hold_xy and frame_idx > start:  # xy where the window's first frame left it
+                        if (key, start) not in self._foot_lock_xy:
+                            _, p_last, _ = self._calc_manipulator_jacobians(q_t_last, links={key: key}, obj_frame=False)
+                            self._foot_lock_xy[(key, start)] = p_last[key][:2].copy()
+                            self._calc_manipulator_jacobians(q, links={key: key}, obj_frame=False)  # data back at q
+                        d_xy = self._foot_lock_xy[(key, start)] - p_WF_dict[key][:2]
+                        Jxy = J_WF[:2, self.q_a_indices]
+                        constraints += [
+                            Jxy @ dqa >= d_xy - self.foot_lock.tolerance,
+                            Jxy @ dqa <= d_xy + self.foot_lock.tolerance,
+                        ]
 
         labels += ["foot"] * (len(constraints) - len(labels))
         # Frame-0 stand: tight bounds on frame 0, widening with the falling stand weight over the blend
@@ -919,6 +940,12 @@ class InteractionMeshRetargeter:
             else:
                 col_rows.append((Ja_n, rhs))
                 col_names.append(self._pair_name(key[1], key[2]))
+
+        # Seated contact (seat_contact): the body over its contact location on the object, the contact bodies on it
+        if self.seat is not None and any(s <= frame_idx <= e for s, e in self.seat["windows"]):
+            rows, names = self._seat_rows(q)
+            constraints += [J @ dqa >= lb for J, lb, _ in rows] + [J @ dqa <= ub for J, _, ub in rows]
+            labels += [f"seat contact {n} lower" for n in names] + [f"seat contact {n} upper" for n in names]
 
         # Joint limits constraints (actuated)
         if self.activate_joint_limits:
@@ -1729,6 +1756,43 @@ class InteractionMeshRetargeter:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if on else (0, 0)
         for g in self._task_object_geoms:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if before else (0, 0)
+
+    def _seat_rows(self, q: np.ndarray):
+        """Linearized seated-contact rows (J, lower, upper) on dqa at q: body xy on the object-frame target, and the
+        smallest contact-body / object geom distance in [-penetration_tolerance, gap_tolerance]."""
+        S = self.seat
+        if not self.has_dynamic_object:
+            raise RuntimeError("seat_contact needs the task object in q (object_interaction)")
+        body = S["body"]
+        J_B, p_B, _ = self._calc_manipulator_jacobians(q, links={body: body}, obj_frame=False)  # also mj_forward at q
+        R_o = Rotation.from_quat([q[-3], q[-2], q[-1], q[-4]]).as_matrix()
+        target = q[-7:-4] + R_o @ np.asarray(S["target_local"], dtype=float)
+        d_xy = target[:2] - p_B[body][:2]
+        tol = float(S["xy_tolerance"])
+        rows = [(J_B[body][i, self.q_a_indices], d_xy[i] - tol, d_xy[i] + tol) for i in range(2)]
+        names = ["x", "y"]
+        m, d = self.robot_model, self.robot_data
+        bids = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, b) for b in S["contact_bodies"]}
+        robot_g = [g for g in range(m.ngeom) if int(m.geom_bodyid[g]) in bids and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        obj_g = [g for g in range(m.ngeom) if self.object_name in self._geom_names[g] and (m.geom_contype[g] or m.geom_conaffinity[g])]
+        if not robot_g or not obj_g:
+            raise RuntimeError(f"seat_contact: {len(robot_g)} contact-body geoms, {len(obj_g)} object geoms")
+        fromto, best = np.zeros(6), None
+        for g1 in robot_g:
+            for g2 in obj_g:
+                dist = mujoco.mj_geomDistance(m, d, g1, g2, 10.0, fromto)
+                if best is None or dist < best[0]:
+                    best = (dist, g1, g2, fromto.copy())
+        dist, g1, g2, ft = best
+        J = self._compute_jacobian_for_contact_relative(m.geom(g1), m.geom(g2), self._geom_names[g1], self._geom_names[g2], ft, dist)
+        rows.append((J[self.q_a_indices], -dist - self.penetration_tolerance, float(S["gap_tolerance"]) - dist))
+        names.append(f"gap {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)")
+        return rows, names
+
+    def _foot_lock_start(self, foot_link_key: str, frame_idx: int) -> int:
+        """First frame of the foot-lock window holding frame_idx (the caller checked it is locked)."""
+        side = "left" if "left" in foot_link_key.lower() else "right"
+        return next(s for s, e in self._foot_lock_windows[side] if s <= frame_idx <= e)
 
     def _is_foot_locked_in_window(self, foot_link_key: str, frame_idx: int) -> float | None:
         """Return z_floor if foot is locked at this frame, else None."""

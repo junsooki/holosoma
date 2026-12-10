@@ -32,6 +32,14 @@ class FootLockConfig:
     """Source toe height (m, after preprocessing) below which a velocity-contact frame may be locked (auto_windows)."""
     auto_min_frames: int = 5
     """Minimum run length (frames) of an automatic foot-lock window (auto_windows)."""
+    windows_file: str = ""
+    """JSON file holding ``windows`` (same format; {"left": [[start, end, z_floor], ...], "right": [...]}), read when
+    ``windows`` is None: planted-foot windows labelled outside holosoma (e.g. from the human motion)."""
+    hold_xy: bool = False
+    """No sliding while planted: from a window's second frame on, every foot sticking link's xy is held at its position on
+    the window's first frame (that frame's solution) within ``tolerance``, as the Z pinning is. On its window frames a
+    locked foot takes no stock foot-sticking rows (activate_foot_sticking: xy within foot_sticking_tolerance of the previous
+    frame, by holosoma's own velocity contact rule): its xy rule is this one."""
 
 
 @dataclass(frozen=True)
@@ -145,6 +153,13 @@ class RetargeterConfig:
     (L, T, 3, 3) source (human) rotations per frame, `weight` (L,). From frame 1 on, each body's world rotation change
     from the previous solved frame is matched to the source's: weight ||J_r dq - log(R_s(t) R_s(t-1)^T R(t-1) R^T)||^2
     (no rest-pose offset between the source and the robot body is needed)."""
+    seat_contact: str = ""
+    """Opt-in seated contact, a JSON path; empty = off. Keys: `windows` [[start, end], ...] inclusive frames, `body` the
+    robot body whose origin is placed (e.g. pelvis), `contact_bodies` the robot bodies whose collision geoms touch the seat,
+    `target_local` [x, y, z] the contact location in the task object's frame (only x, y are used), `xy_tolerance` (m),
+    `gap_tolerance` (m). On window frames, hard: the body origin's xy at the object pose applied to target_local within
+    xy_tolerance, and the smallest distance between the contact bodies' collision geoms and the task object's at most
+    gap_tolerance (the non-penetration rows keep it at least -penetration_tolerance)."""
     held_object: str = ""
     """Opt-in held object, an npz path; empty = off. Keys: `window` (2,) first and last frame (inclusive), `link` (K,)
     marker body names, `position` (K, T, 3) world targets per frame, `weight` (scalar), optional `joint` (J,) joint names.
