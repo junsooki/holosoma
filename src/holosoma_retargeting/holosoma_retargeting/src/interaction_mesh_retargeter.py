@@ -214,7 +214,7 @@ class InteractionMeshRetargeter:
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
         self.converged_step = 1e-4  # SQP stop: the step norm (rad / m) under which the linearized rows hold to ~1e-8
-        self._restored, self.restoration_steps, self.extended_frames = False, [], []  # SQP feasibility-restoration steps (frame per step)
+        self._restored, self.restoration_steps, self.extended_frames, self._project = False, [], [], False  # SQP feasibility-restoration steps (frame per step)
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
@@ -1032,6 +1032,8 @@ class InteractionMeshRetargeter:
             s2_cons, s2_terms = self._stage2(q, q_a_n_last, q_t_last, frame_idx, dqa, {"collision": col_rows, "foot": foot_rows}, hard=True)
             constraints = base + s2_cons
             obj_terms = s2_terms + self._link_target_terms(q, q_t_last, frame_idx, dqa)
+        if self._project and self.prior is None:  # projection step: the nearest point meeting the linearized hard rows
+            obj_terms = [cp.sum_squares(dqa)]
 
         problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
 
@@ -2010,6 +2012,22 @@ class InteractionMeshRetargeter:
             if np.isclose(cost, last_cost) and np.linalg.norm(q_n[self.q_a_indices] - q_a_n_last) < self.converged_step:
                 break
             last_cost = cost
+        # projection: up to 3 steps to the nearest point meeting the hard rows re-linearized at the iterate (Newton on
+        # the active rows: the last SQP step's linearization error, 10-35 um past the seat xy box in D7-vm20 and the seat
+        # test, shrinks quadratically); a no-op on a frame whose rows already hold
+        if not self._restored:
+            self._project = True
+            try:
+                for _ in range(3):
+                    q_prev = q_n[self.q_a_indices].copy()
+                    q_n, _ = self.solve_single_iteration(
+                        q_locked=q_locked, q_a_n_last=q_prev, q_t_last=q_t_last, target_laplacian=target_laplacian,
+                        adj_list=adj_list, obj_pts_local=obj_pts_local, foot_sticking=foot_sticking, q_a_nominal=q_a_nominal,
+                        w_nominal_tracking=w_nominal_tracking, init_t=init_t, frame_idx=frame_idx)
+                    if self._restored or np.linalg.norm(q_n[self.q_a_indices] - q_prev) < 1e-9:
+                        break
+            finally:
+                self._project = False
         if self._restored:
             raise RuntimeError(f"frame {frame_idx}: the hard rows are still not met after {max(n_iter, 50)} SQP iterations (restoration steps "
                                f"only); still violated (row group, max violation): {getattr(self, '_restore_violated', None)}")
