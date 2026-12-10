@@ -213,6 +213,7 @@ class InteractionMeshRetargeter:
         self.rotation_increments = dict(np.load(rotation_increments, allow_pickle=True)) if rotation_increments else None
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
+        self._restored, self.restoration_steps = False, []  # SQP feasibility-restoration steps (frame per step)
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
@@ -720,8 +721,11 @@ class InteractionMeshRetargeter:
             robot_kpts_handle_list.clear()
 
         # Save results
+        if self.restoration_steps:
+            print(f"[restoration] {len(self.restoration_steps)} feasibility-restoration SQP steps on frames {sorted(set(self.restoration_steps))}")
         np.savez(
             dest_res_path,
+            restoration_frames=np.array(sorted(set(self.restoration_steps)), dtype=int),
             qpos=np.array(retargeted_motions)[1:],
             human_joints=human_joint_motions,
             fps=30,
@@ -1040,6 +1044,26 @@ class InteractionMeshRetargeter:
             problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
             problem.solve(solver=cp.CLARABEL, **solver_kwargs)
 
+        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) and self.prior is None and not slack_rows and not init_t:
+            # SQP feasibility restoration: the hard rows cannot all be met within one trust-region step from this
+            # iterate; step (inside the cone) toward them by minimising their total violation. Not a solution: the
+            # frame is accepted only from a regular iteration that meets every row (iterate()).
+            relaxed, slacks = [], []
+            for c, lab in zip(constraints[: len(labels)], labels):
+                if isinstance(c, cp.constraints.Inequality):
+                    s_ = cp.Variable(c.shape, nonneg=True)
+                    relaxed.append(c.args[0] <= c.args[1] + s_)
+                    slacks.append(s_)
+                else:
+                    relaxed.append(c)
+            restore = cp.Problem(cp.Minimize(sum(cp.sum(s_) for s_ in slacks) + 1e-6 * cp.sum_squares(dqa)), relaxed)
+            restore.solve(solver=cp.CLARABEL)
+            if restore.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                self._restored = True
+                q_star = np.copy(q)
+                q_star[self.q_a_indices] = dqa.value + q_a_n_last
+                q_star[3:7] /= np.linalg.norm(q_star[3:7]) + 1e-12
+                return q_star, np.inf
         if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
             if self.prior is None and not slack_rows:
                 self._infeasible_rows(constraints[: len(labels)], labels, frame_idx)
@@ -1942,6 +1966,7 @@ class InteractionMeshRetargeter:
         """Iterate the solver for multiple iterations."""
         last_cost = np.inf
         for _ in range(n_iter):
+            self._restored = False
             q_a_n_last = q_n[self.q_a_indices]
             q_n, cost = self.solve_single_iteration(
                 q_locked=q_locked,
@@ -1956,9 +1981,14 @@ class InteractionMeshRetargeter:
                 init_t=init_t,
                 frame_idx=frame_idx,
             )
+            if self._restored:  # a restoration step: keep iterating
+                self.restoration_steps.append(frame_idx)
+                continue
             if np.isclose(cost, last_cost):
                 break
             last_cost = cost
+        if self._restored:
+            raise RuntimeError(f"frame {frame_idx}: the hard rows are still not met after {n_iter} SQP iterations (restoration steps only)")
         return q_n, cost
 
     def _draw_self_collision_geoms(self):
