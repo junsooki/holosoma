@@ -528,6 +528,7 @@ def build_retargeter_kwargs_from_config(
         "rotation_increments": retargeter_config.rotation_increments,
         "held_object": retargeter_config.held_object,
         "seat_contact": retargeter_config.seat_contact,
+        "contact_window": retargeter_config.contact_window,
         "prior": retargeter_config.prior,
         "hand_contacts": retargeter_config.hand_contacts,
         "collision_slack": retargeter_config.collision_slack,

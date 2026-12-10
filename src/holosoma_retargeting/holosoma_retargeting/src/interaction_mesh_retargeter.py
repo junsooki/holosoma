@@ -78,6 +78,7 @@ class InteractionMeshRetargeter:
         rotation_increments: str = "",
         held_object: str = "",
         seat_contact: str = "",
+        contact_window: int = 0,
         prior: str = "",
         hand_contacts: str = "",
         collision_slack: float = 0.0,
@@ -213,6 +214,7 @@ class InteractionMeshRetargeter:
         self.rotation_increments = dict(np.load(rotation_increments, allow_pickle=True)) if rotation_increments else None
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
+        self.contact_window = int(contact_window)
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
         if (self.prior is None) != (self.hc is None):
@@ -577,6 +579,7 @@ class InteractionMeshRetargeter:
         obj_pts_list = []  # original size object pts
 
         print(f"\nStarting motion retargeting for {num_frames} frames...")
+        frame_inputs = []  # contact_window: each frame's inputs for the joint re-solve
 
         with tqdm(range(num_frames)) as pbar:
             for i in pbar:
@@ -668,6 +671,10 @@ class InteractionMeshRetargeter:
                         robot_link_positions, name="robot_kpts", rgba=(0, 1, 0, 1)
                     )
 
+                frame_inputs.append(dict(q_locked=q_locked_list[i], target_laplacian=target_laplacian, adj_list=adj_list,
+                                         obj_pts_local=obj_pts_i, foot_sticking=foot_sticking_sequences[i],
+                                         w_nominal_tracking=w_nominal_tracking,
+                                         q_a_nominal=(q_nominal_list[i, self.q_a_indices] if q_nominal_list is not None else None)))
                 if self.prior is not None:
                     self._stage2_record(q, i, time.time() - t_solve)
                 elif self.collision_slack > 0:  # the last iteration's slack: how deep the solve lets it penetrate, which pair
@@ -699,6 +706,14 @@ class InteractionMeshRetargeter:
             for handle in robot_kpts_handle_list:
                 handle.remove()
             robot_kpts_handle_list.clear()
+
+        if self.contact_window > 0:
+            if self.prior is not None or self.collision_slack > 0:
+                raise ValueError("contact_window: only with the hard-row frame-by-frame solve (no prior, no collision_slack)")
+            Q = np.array(retargeted_motions)[1:]
+            for a, b in self._contact_windows(num_frames):
+                Q = self._window_solve(Q, frame_inputs, a, b)
+            retargeted_motions = [retargeted_motions[0]] + list(Q)
 
         # Save results
         np.savez(
@@ -764,8 +779,13 @@ class InteractionMeshRetargeter:
         verbose=False,
         init_t=False,
         frame_idx: int = 0,
+        dqa=None,
+        prev=None,
     ):
         """The main function to solve a single iteration of the DiffIK problem.
+        dqa / prev (contact_window): build only, return (constraints, foot-sticking constraints, cost terms) on the given
+        variable dqa; prev = the previous frame's step variable, which the smoothness and foot-sticking rows couple to
+        (q_t_last is then that frame's linearization point).
         Args:
             q_locked: the locked robot and object configuration.
             q_a_n_last: the last optimized robot configuration at current time step.
@@ -816,7 +836,10 @@ class InteractionMeshRetargeter:
         sqrt_w3 = np.sqrt(np.repeat(w_v, 3))
 
         # Decision variables
-        dqa = cp.Variable(len(self.q_a_indices), name="dqa")
+        build_only = dqa is not None
+        if not build_only:
+            dqa = cp.Variable(len(self.q_a_indices), name="dqa")
+        sticking = []
         lap_var = cp.Variable(3 * V, name="laplacian")
 
         # Constraints list
@@ -835,7 +858,7 @@ class InteractionMeshRetargeter:
 
             # Foot sticking: constrain XY to stay near previous frame position
             if apply_foot_sticking:
-                _, p_WF_t_last_dict, _ = self._calc_manipulator_jacobians(
+                J_WF_t_last_dict, p_WF_t_last_dict, _ = self._calc_manipulator_jacobians(
                     q_t_last, links=self.foot_links, obj_frame=False
                 )
                 left_key = right_key = None
@@ -858,10 +881,11 @@ class InteractionMeshRetargeter:
 
                         Jxy = J_WF[:2, self.q_a_indices]  # (2 x nq_act)
                         if self.prior is None:
-                            constraints += [
-                                Jxy @ dqa >= p_lb[:2],
-                                Jxy @ dqa <= p_ub[:2],
-                            ]
+                            move = Jxy @ dqa
+                            if prev is not None:  # the previous frame moves too
+                                move = move - J_WF_t_last_dict[key][:2, self.q_a_indices] @ prev
+                            sticking += [move >= p_lb[:2], move <= p_ub[:2]]
+                            constraints += sticking[-2:]
                         else:
                             foot_rows += [(Jxy[i], p_lb[i]) for i in range(2)] + [(-Jxy[i], -p_ub[i]) for i in range(2)]
 
@@ -879,7 +903,7 @@ class InteractionMeshRetargeter:
                         Jz @ dqa <= z_delta + self.foot_lock.tolerance,
                     ]
                     start = self._foot_lock_start(key, frame_idx)
-                    if self.foot_lock.hold_xy and frame_idx > start:  # xy where the window's first frame left it
+                    if self.foot_lock.hold_xy and (frame_idx > start or (build_only and (key, start) in self._foot_lock_xy)):  # xy where the window's first frame left it
                         if (key, start) not in self._foot_lock_xy:
                             _, p_last, _ = self._calc_manipulator_jacobians(q_t_last, links={key: key}, obj_frame=False)
                             self._foot_lock_xy[(key, start)] = p_last[key][:2].copy()
@@ -977,6 +1001,8 @@ class InteractionMeshRetargeter:
 
         # Smoothness cost
         dqa_smooth = q_t_last[self.q_a_indices] - q_a_n_last
+        if prev is not None:  # the previous frame's step: smoothness between the two unknowns
+            dqa_smooth = dqa_smooth + prev
         if np.isscalar(self.smooth_weight):
             obj_terms.append(self.smooth_weight * cp.sum_squares(dqa - dqa_smooth))
         else:
@@ -1004,6 +1030,8 @@ class InteractionMeshRetargeter:
             constraints = base + s2_cons
             obj_terms = s2_terms + self._link_target_terms(q, q_t_last, frame_idx, dqa)
 
+        if build_only:
+            return constraints, sticking, obj_terms
         problem = cp.Problem(cp.Minimize(cp.sum(obj_terms)), constraints)
 
         # -------- Solve with Clarabel --------
@@ -1756,6 +1784,55 @@ class InteractionMeshRetargeter:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if on else (0, 0)
         for g in self._task_object_geoms:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if before else (0, 0)
+
+    def _contact_windows(self, T: int) -> list[tuple[int, int]]:
+        """Frames within contact_window of a contact switch (a seat or foot-lock window's first frame, or the frame after
+        its last), merged where they overlap; frame 0 and the last frame stay fixed."""
+        sw = set()
+        for s, e in (self.seat["windows"] if self.seat is not None else []):
+            sw |= {int(s), int(e) + 1}
+        if self.foot_lock.enable:
+            for wins in self._foot_lock_windows.values():
+                for s, e in wins:
+                    sw |= {int(s), int(e) + 1}
+        K, out = self.contact_window, []
+        for c in sorted(c for c in sw if 0 < c < T):
+            a, b = max(1, c - K), min(T - 2, c + K)
+            if out and a <= out[-1][1] + 1:
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        print(f"[contact_window] switches {sorted(c for c in sw if 0 < c < T)} -> joint windows {out}")
+        return out
+
+    def _window_solve(self, Q: np.ndarray, inputs: list, a: int, b: int, n_iter: int = 10) -> np.ndarray:
+        """Frames a..b solved together (SQP, each frame linearized at its current solution, its step-size cone kept); frame
+        a-1 fixed, frame b+1 fixed but its smoothness and foot-sticking rows to frame b kept. Hard rows stay hard."""
+        Q, qa, last = Q.copy(), self.q_a_indices, np.inf
+        for it in range(n_iter):
+            cons, obj, steps = [], [], {}
+            for k in range(a, min(b + 1, len(Q) - 1) + 1):
+                dq = cp.Variable(self.nq_a, name=f"dqa{k}")
+                c_k, stick_k, o_k = self.solve_single_iteration(
+                    q_a_n_last=Q[k][qa], q_t_last=Q[k - 1], init_t=False, frame_idx=k, dqa=dq, prev=steps.get(k - 1), **inputs[k])
+                steps[k] = dq
+                obj += o_k
+                if k <= b:
+                    cons += c_k + [cp.SOC(self.step_size, dq)]
+                else:  # the fixed next frame: only its coupling to frame b
+                    cons += stick_k + [dq == 0]
+            problem = cp.Problem(cp.Minimize(cp.sum(obj)), cons)
+            problem.solve(solver=cp.CLARABEL)
+            if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                raise RuntimeError(f"[contact_window] window {a}-{b} SQP iteration {it}: {problem.status}")
+            for k in range(a, b + 1):
+                Q[k][qa] = Q[k][qa] + steps[k].value
+                Q[k][3:7] /= np.linalg.norm(Q[k][3:7]) + 1e-12
+            print(f"[contact_window] window {a}-{b} iteration {it} cost {problem.value:.4f}")
+            if np.isclose(problem.value, last):
+                break
+            last = problem.value
+        return Q
 
     def _seat_rows(self, q: np.ndarray):
         """Linearized seated-contact rows (J, lower, upper) on dqa at q: the body point's xy on the object-frame target, and the

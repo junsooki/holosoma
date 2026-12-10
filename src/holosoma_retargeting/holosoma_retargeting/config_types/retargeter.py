@@ -153,6 +153,12 @@ class RetargeterConfig:
     (L, T, 3, 3) source (human) rotations per frame, `weight` (L,). From frame 1 on, each body's world rotation change
     from the previous solved frame is matched to the source's: weight ||J_r dq - log(R_s(t) R_s(t-1)^T R(t-1) R^T)||^2
     (no rest-pose offset between the source and the robot body is needed)."""
+    contact_window: int = 0
+    """Joint re-solve around contact switches; 0 = off. After the frame-by-frame pass, the frames within this many frames
+    of a switch (a seat_contact window or a foot_lock window starting or ending) are solved together as one SQP problem:
+    each frame's own cost and hard rows, its smoothness and foot-sticking rows coupled to the previous frame's unknown,
+    the frames outside held fixed (the next one keeps its coupling rows). The frame-by-frame pass meets a contact's
+    hard rows on its first frame alone; the joint solve lets the frames before it move toward them."""
     seat_contact: str = ""
     """Opt-in seated contact, a JSON path; empty = off. Keys: `windows` [[start, end], ...] inclusive frames, `body` the
     robot body, `body_point` [x, y, z] the point in that body's frame that is placed (e.g. the bottom of the pelvis), `contact_bodies` the robot bodies whose collision geoms touch the seat,
