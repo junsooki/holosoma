@@ -1863,9 +1863,9 @@ class InteractionMeshRetargeter:
                     best = (dist, g1, g2, fromto.copy())
         dist, g1, g2, ft = best
         J = self._compute_jacobian_for_contact_relative(m.geom(g1), m.geom(g2), self._geom_names[g1], self._geom_names[g2], ft, dist)
-        # touching: no farther than the person's lift off their seated clearance (0 while they sit); without a person
-        # clearance, within gap_tolerance
-        top = max(float(S["clearance"][frame_idx]), 0.0) if "clearance" in S else float(S["gap_tolerance"])
+        # touching on the contact window (the person sits there; their buttock vertex's frame-to-frame lift is pose noise:
+        # followed, it bounced the robot 3 cm, D7-vm13); without a person clearance, within gap_tolerance
+        top = 0.0 if "clearance" in S else float(S["gap_tolerance"])
         rows.append((J[self.q_a_indices], -dist - self.penetration_tolerance, top - dist))
         names.append(f"gap {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)")
         return rows, names
