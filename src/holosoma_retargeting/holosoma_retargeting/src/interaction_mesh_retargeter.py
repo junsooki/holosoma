@@ -1052,17 +1052,20 @@ class InteractionMeshRetargeter:
             # SQP feasibility restoration: the hard rows cannot all be met within one trust-region step from this
             # iterate; step (inside the cone) toward them by minimising their total violation. Not a solution: the
             # frame is accepted only from a regular iteration that meets every row (iterate()).
-            relaxed, slacks = [], []
+            relaxed, slacks, slack_labels = [], [], []
             for c, lab in zip(constraints[: len(labels)], labels):
                 if isinstance(c, cp.constraints.Inequality):
                     s_ = cp.Variable(c.shape, nonneg=True)
                     relaxed.append(c.args[0] <= c.args[1] + s_)
                     slacks.append(s_)
+                    slack_labels.append(lab)
                 else:
                     relaxed.append(c)
             restore = cp.Problem(cp.Minimize(sum(cp.sum(s_) for s_ in slacks) + 1e-6 * cp.sum_squares(dqa)), relaxed)
             restore.solve(solver=cp.CLARABEL)
             if restore.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                self._restore_violated = sorted({(lab, round(float(np.max(s_.value)), 6)) for s_, lab in zip(slacks, slack_labels)
+                                                 if np.max(s_.value) > 1e-7}, key=lambda x: -x[1])
                 self._restored = True
                 q_star = np.copy(q)
                 q_star[self.q_a_indices] = dqa.value + q_a_n_last
@@ -2001,7 +2004,8 @@ class InteractionMeshRetargeter:
                 break
             last_cost = cost
         if self._restored:
-            raise RuntimeError(f"frame {frame_idx}: the hard rows are still not met after {n_iter} SQP iterations (restoration steps only)")
+            raise RuntimeError(f"frame {frame_idx}: the hard rows are still not met after {max(n_iter, 50)} SQP iterations (restoration steps "
+                               f"only); still violated (row group, max violation): {getattr(self, '_restore_violated', None)}")
         return q_n, cost
 
     def _draw_self_collision_geoms(self):
