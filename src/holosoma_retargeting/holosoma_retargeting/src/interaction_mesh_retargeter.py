@@ -213,6 +213,7 @@ class InteractionMeshRetargeter:
         self.rotation_increments = dict(np.load(rotation_increments, allow_pickle=True)) if rotation_increments else None
         self.held = dict(np.load(held_object, allow_pickle=True)) if held_object else None
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
+        self.converged_step = 1e-4  # SQP stop: the step norm (rad / m) under which the linearized rows hold to ~1e-8
         self._restored, self.restoration_steps = False, []  # SQP feasibility-restoration steps (frame per step)
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
@@ -1987,7 +1988,9 @@ class InteractionMeshRetargeter:
             if self._restored:  # a restoration step: keep iterating
                 self.restoration_steps.append(frame_idx)
                 continue
-            if np.isclose(cost, last_cost):
+            # converged: the cost settled and the last step is too small to leave a linearization error on the hard
+            # rows (a large last step left 0.2 mm and 0.1 mm past a foot-lock and a seat row, D7-vm12)
+            if np.isclose(cost, last_cost) and np.linalg.norm(q_n[self.q_a_indices] - q_a_n_last) < self.converged_step:
                 break
             last_cost = cost
         if self._restored:
