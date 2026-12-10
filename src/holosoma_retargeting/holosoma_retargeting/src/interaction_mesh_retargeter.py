@@ -900,12 +900,15 @@ class InteractionMeshRetargeter:
 
                     z_delta = z_anchor - p_WF_dict[key][2]
                     Jz = J_WF[2, self.q_a_indices]
-                    constraints += [
-                        Jz @ dqa >= z_delta - self.foot_lock.tolerance,
-                        Jz @ dqa <= z_delta + self.foot_lock.tolerance,
-                    ]
+                    # the planted windows come from the person's foot joint, at the ball of the foot: the ball (front sole
+                    # points) is held; a heel point only stays on or above the support, so the heel can lift at push-off as
+                    # the person's does (holding it flat capped the root and it jumped 2.5 m/s at release, 8080 D7-vm2)
+                    heel = self._is_heel_point(key)
+                    constraints += [Jz @ dqa >= z_delta - self.foot_lock.tolerance]
+                    if not heel:
+                        constraints += [Jz @ dqa <= z_delta + self.foot_lock.tolerance]
                     start = self._foot_lock_start(key, frame_idx)
-                    if self.foot_lock.hold_xy and frame_idx > start:  # xy where the window's first frame left it
+                    if self.foot_lock.hold_xy and frame_idx > start and not heel:  # xy where the window's first frame left it
                         if (key, start) not in self._foot_lock_xy:
                             _, p_last, _ = self._calc_manipulator_jacobians(q_t_last, links={key: key}, obj_frame=False)
                             self._foot_lock_xy[(key, start)] = p_last[key][:2].copy()
@@ -1874,6 +1877,11 @@ class InteractionMeshRetargeter:
         rows.append((J[self.q_a_indices], -dist - self.penetration_tolerance, top - dist))
         names.append(f"gap {self._pair_name(g1, g2)} (phi {dist * 1000:.1f} mm)")
         return rows, names
+
+    def _is_heel_point(self, link: str) -> bool:
+        """A foot sole point behind its ankle (body x < 0 in the parent ankle frame)."""
+        bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, link)
+        return bid >= 0 and float(self.robot_model.body_pos[bid][0]) < 0.0
 
     def _foot_lock_start(self, foot_link_key: str, frame_idx: int) -> int:
         """First frame of the foot-lock window holding frame_idx (the caller checked it is locked)."""
