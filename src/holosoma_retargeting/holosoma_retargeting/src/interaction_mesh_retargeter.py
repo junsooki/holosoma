@@ -1758,16 +1758,18 @@ class InteractionMeshRetargeter:
             self.robot_model.geom_contype[g], self.robot_model.geom_conaffinity[g] = (contype[g], conaff[g]) if before else (0, 0)
 
     def _seat_rows(self, q: np.ndarray):
-        """Linearized seated-contact rows (J, lower, upper) on dqa at q: body xy on the object-frame target, and the
+        """Linearized seated-contact rows (J, lower, upper) on dqa at q: the body point's xy on the object-frame target, and the
         smallest contact-body / object geom distance in [-penetration_tolerance, gap_tolerance]."""
         S = self.seat
         if not self.has_dynamic_object:
             raise RuntimeError("seat_contact needs the task object in q (object_interaction)")
-        body = S["body"]
-        J_B, p_B, _ = self._calc_manipulator_jacobians(q, links={body: body}, obj_frame=False)  # also mj_forward at q
+        body, point = S["body"], np.asarray(S["body_point"], dtype=float)
+        J_B, _, _ = self._calc_manipulator_jacobians(q, links={body: body}, obj_frame=False, point_offsets=point)  # mj_forward at q
+        bid = mujoco.mj_name2id(self.robot_model, mujoco.mjtObj.mjOBJ_BODY, body)
+        p_point = self.robot_data.xpos[bid] + self.robot_data.xmat[bid].reshape(3, 3) @ point
         R_o = Rotation.from_quat([q[-3], q[-2], q[-1], q[-4]]).as_matrix()
         target = q[-7:-4] + R_o @ np.asarray(S["target_local"], dtype=float)
-        d_xy = target[:2] - p_B[body][:2]
+        d_xy = target[:2] - p_point[:2]
         tol = float(S["xy_tolerance"])
         rows = [(J_B[body][i, self.q_a_indices], d_xy[i] - tol, d_xy[i] + tol) for i in range(2)]
         names = ["x", "y"]
