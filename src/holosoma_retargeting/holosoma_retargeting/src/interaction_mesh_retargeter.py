@@ -215,7 +215,6 @@ class InteractionMeshRetargeter:
         self.seat = json.loads(Path(seat_contact).read_text()) if seat_contact else None
         self.converged_step = 1e-4  # SQP stop: the step norm (rad / m) under which the linearized rows hold to ~1e-8
         self._restored, self.restoration_steps, self.extended_frames = False, [], []  # SQP feasibility-restoration steps (frame per step)
-        self._pair_normal: dict[tuple[int, int], np.ndarray] = {}  # (geom1, geom2) -> last unit normal B->A
         self._seat_rho = None  # seat approach / release: robot-to-person clearance ratio per segment, from the first pass
         self.prior = np.load(prior)["qpos"] if prior else None
         self.hc = dict(np.load(hand_contacts, allow_pickle=True)) if hand_contacts else None
@@ -2180,6 +2179,19 @@ class InteractionMeshRetargeter:
             line_width=0.01,
         )
 
+    def _distance_gradient(self, g1: int, g2: int, eps: float = 1e-3) -> np.ndarray:
+        """Unit gradient of mj_geomDistance(g1, g2) in geom g1's world position (central differences on geom_xpos)."""
+        m, d, ft, n = self.robot_model, self.robot_data, np.zeros(6), np.zeros(3)
+        p0 = d.geom_xpos[g1].copy()
+        for i in range(3):
+            d.geom_xpos[g1, i] = p0[i] + eps
+            dp = mujoco.mj_geomDistance(m, d, g1, g2, 10.0, ft)
+            d.geom_xpos[g1, i] = p0[i] - eps
+            dm = mujoco.mj_geomDistance(m, d, g1, g2, 10.0, ft)
+            d.geom_xpos[g1, i] = p0[i]
+            n[i] = (dp - dm) / (2 * eps)
+        return n / max(np.linalg.norm(n), 1e-12)
+
     def _compute_jacobian_for_contact_relative(self, geom1, geom2, geom1_name, geom2_name, fromto, dist):
         # Get closest points from fromto buffer
         pos1 = fromto[:3]  # closest point on geom1
@@ -2211,14 +2223,11 @@ class InteractionMeshRetargeter:
             nhat_BA_W = obstacle_normal
         elif dist != 0.0 and norm_v > 1e-12:
             nhat_BA_W = np.sign(dist) * (v / norm_v)
-            self._pair_normal[(geom1.id, geom2.id)] = nhat_BA_W
-        # Touching meshes: at zero distance MuJoCo gives (near-)coincident closest points and np.sign(0) = 0, so no normal;
-        # the pair's normal from its last separated or penetrating query holds (a zero normal dropped the touching seat
-        # row: the pelvis jumped 37 mm off the seat on alternate frames, D7-vm17)
-        elif (geom1.id, geom2.id) in self._pair_normal:
-            nhat_BA_W = self._pair_normal[(geom1.id, geom2.id)]
-        elif norm_v > 1e-12:
-            nhat_BA_W = np.sign(dist) * (v / norm_v)
+        # Touching: at zero distance MuJoCo gives (near-)coincident closest points and np.sign(0) = 0, so no normal (a
+        # zero normal dropped the touching seat row: the pelvis jumped 37 mm off the seat on alternate frames, D7-vm17);
+        # the normal is the signed distance's gradient in geom1's position, by central differences
+        elif not ("ground" in geom1_name.lower() or "ground" in geom2_name.lower()):
+            nhat_BA_W = self._distance_gradient(geom1.id, geom2.id)
         # Degenerate: points coincide. Heuristics fallback.
         # If one side is a plane/ground, use its known normal.
         elif "ground" in geom2_name.lower():
